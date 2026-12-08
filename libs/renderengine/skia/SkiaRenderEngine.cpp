@@ -18,6 +18,7 @@
 
 #include "SkiaRenderEngine.h"
 
+#include <atomic>
 #include <string_view>
 
 #include <SkBlendMode.h>
@@ -103,6 +104,19 @@ namespace {
 // Debugging settings
 static const bool kPrintLayerSettings = false;
 static const bool kGaneshFlushAfterEveryLayer = kPrintLayerSettings;
+
+// Some vendor mappers do not know StandardMetadataType::SMPTE2094_50 (id 24),
+// which Android 14 added to the AIDL enum: an Amlogic gralloc built from
+// Android 13 tables answers UNSUPPORTED for every query and logs "Mapper
+// error: 7" from the blob itself. AGTM is asked once per layer per frame, so
+// on such a device SurfaceFlinger floods logcat while layers are GPU
+// composed. Ask once, and stop asking when the mapper keeps failing; a
+// handful of errors in a row keeps a single transient failure from
+// disabling AGTM for the whole session.
+static constexpr int kAgtmMetadataFailureLimit = 3;
+static std::atomic<bool> sAgtmMetadataSupported{true};
+static std::atomic<int> sAgtmMetadataFailures{0};
+static std::atomic<bool> sAgtmMetadataChecked{false};
 
 } // namespace
 
@@ -1371,15 +1385,30 @@ void SkiaRenderEngine::drawLayersInternal(
         const ui::Dataspace layerDataspace = layer.sourceDataspace;
 
         std::optional<skhdr::AdaptiveGlobalToneMap> agtm;
-        if (layer.source.buffer.buffer) {
+        if (layer.source.buffer.buffer &&
+            sAgtmMetadataSupported.load(std::memory_order_relaxed)) {
             std::optional<std::vector<uint8_t>> smpte2094_50;
-            if (layer.source.buffer.buffer->getBuffer()->getSmpte2094_50(&smpte2094_50) == OK &&
-                smpte2094_50) {
+            const status_t status =
+                    layer.source.buffer.buffer->getBuffer()->getSmpte2094_50(&smpte2094_50);
+            if (status == OK && smpte2094_50) {
+                sAgtmMetadataFailures.store(0, std::memory_order_relaxed);
                 auto smpte2094_50Data =
                         SkData::MakeWithoutCopy(smpte2094_50->data(), smpte2094_50->size());
                 skhdr::AdaptiveGlobalToneMap parsedAgtm;
                 if (parsedAgtm.parse(smpte2094_50Data.get())) {
                     agtm = parsedAgtm;
+                }
+            } else if (status != OK && status != NO_MEMORY) {
+                // UNSUPPORTED (or any other permanent failure): the mapper has no
+                // SMPTE2094-50 metadata at all, so every later lookup is pointless
+                // and only feeds the blob's own error logging.
+                if (sAgtmMetadataFailures.fetch_add(1, std::memory_order_relaxed) + 1 >=
+                    kAgtmMetadataFailureLimit) {
+                    sAgtmMetadataSupported.store(false, std::memory_order_relaxed);
+                    if (!sAgtmMetadataChecked.exchange(true)) {
+                        ALOGW("SMPTE2094-50 metadata is not supported by the mapper "
+                              "(status %d), skipping AGTM lookups", status);
+                    }
                 }
             }
         }

@@ -25,7 +25,21 @@
 #include <ui/HdrRenderTypeUtils.h>
 #include <ui/Rotation.h>
 
+#include <atomic>
+
 namespace android {
+
+namespace {
+
+// Same story as in SkiaRenderEngine: a vendor mapper that predates
+// StandardMetadataType::SMPTE2094_50 answers UNSUPPORTED for every query and
+// logs it from inside the blob. Screen capture asks per layer per frame, so
+// stop asking once the mapper has failed consistently.
+constexpr int kAgtmMetadataFailureLimit = 3;
+std::atomic<bool> sAgtmMetadataSupported{true};
+std::atomic<int> sAgtmMetadataFailures{0};
+
+} // namespace
 
 std::shared_ptr<ScreenCaptureOutput> createScreenCaptureOutput(ScreenCaptureOutputArgs args) {
     std::shared_ptr<ScreenCaptureOutput> output = compositionengine::impl::createOutputTemplated<
@@ -129,8 +143,18 @@ ScreenCaptureOutput::generateLuts() {
             const auto hdrType = getHdrRenderType(layerState.dataspace, pixelFormat,
                                                   layerFEState->desiredHdrSdrRatio);
             std::optional<std::vector<uint8_t>> smpte2094_50;
-            const bool hasAgtm = layerFEState->buffer &&
-                    layerFEState->buffer->getSmpte2094_50(&smpte2094_50) == OK && smpte2094_50;
+            bool hasAgtm = false;
+            if (layerFEState->buffer && sAgtmMetadataSupported.load(std::memory_order_relaxed)) {
+                const status_t status = layerFEState->buffer->getSmpte2094_50(&smpte2094_50);
+                hasAgtm = status == OK && smpte2094_50.has_value();
+                if (status == OK) {
+                    sAgtmMetadataFailures.store(0, std::memory_order_relaxed);
+                } else if (status != NO_MEMORY &&
+                           sAgtmMetadataFailures.fetch_add(1, std::memory_order_relaxed) + 1 >=
+                                   kAgtmMetadataFailureLimit) {
+                    sAgtmMetadataSupported.store(false, std::memory_order_relaxed);
+                }
+            }
             if (layerFEState->buffer && !layerFEState->luts && !hasAgtm &&
                 hdrType == HdrRenderType::GENERIC_HDR) {
                 buffers.push_back(layerFEState->buffer);
